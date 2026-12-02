@@ -15,9 +15,17 @@ Pré-requisitos (na mesma pasta): baseline_regressao_direta.py e
 figuras_trajetorias_futuras.py. Para a Atividade 3, rode antes o 04:
     python baseline_regressao_direta.py
 
-Uso:
+Uso (modo automático: treina, avalia e gera as figuras das Atividades 1, 2 e 3):
     python classificador_prototipos_topM.py
     python classificador_prototipos_topM.py --K 32 --M 5 --epochs 30 --val-routes 8 9
+
+Uso (NOVO, modo manual: avalia UMA BEV escolhida por você, sem retreinar).
+Usa o classificador salvo pela execução automática e, se existir, a regressão do 04.
+As saídas vão para figures/classificador_prototipos_manual/, com a rota e a BEV no nome:
+    # passando o caminho de uma ou mais imagens BEV (pasta birdview_masks)
+    python classificador_prototipos_topm.py --manual-image gail_experts/route_03/ep_00/birdview_masks/0150_00.png
+    # modo interativo: digite um caminho OU "rota t" (ex.: 3 150); ENTER vazio encerra
+    python classificador_prototipos_topM.py --manual
 """
 import argparse
 import json
@@ -28,6 +36,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from sklearn.cluster import KMeans
+import cv2
 
 import torch
 import torch.nn as nn
@@ -39,8 +48,9 @@ from baseline_regressao_direta import (
     predict as predict_regression, BEVTrajectoryRegressor, pick_examples, nome_cmd,
     COMMAND_TO_IDX,
 )
-# Conversão metros -> pixels do BEV (para desenhar trajetórias sobre a imagem)
-from figuras_trajetorias_futuras import local_to_bev_pixels
+# Conversão metros -> pixels do BEV (para desenhar trajetórias sobre a imagem) e
+# leitura de uma BEV escolhida à mão (modo manual), reaproveitadas do script de figuras
+from figuras_trajetorias_futuras import local_to_bev_pixels, parse_manual_entry, build_manual_sample
 
 KS_ACURACIA = (1, 3, 5, 10)   # os k pedidos no enunciado
 
@@ -154,11 +164,11 @@ def predict_logits(model, bev_u8, cmd_idx, device, batch_size=256):
     return torch.cat(saidas).numpy()
 
 
-def load_regression_predictions(ckpt_path, bev_val, cmd_val, H, device, val_routes):
+def load_regression_model(ckpt_path, H, device, val_routes):
     """
-    Carrega o regressor treinado pelo notebook 04 e prediz a trajetória das
-    amostras de validação (em metros). Devolve None se o checkpoint não existir
-    ou não for compatível (o resto do script funciona sem ele).
+    Carrega o regressor treinado pelo notebook 04. Devolve (modelo, y_scale), ou
+    None se o checkpoint não existir ou não for compatível (o resto do script
+    funciona sem ele).
     """
     ckpt_path = Path(ckpt_path)
     if not ckpt_path.exists():
@@ -182,7 +192,16 @@ def load_regression_predictions(ckpt_path, bev_val, cmd_val, H, device, val_rout
 
     reg = BEVTrajectoryRegressor(H).to(device)
     reg.load_state_dict(ckpt['state_dict'])
-    return predict_regression(reg, bev_val, cmd_val, float(ckpt['y_scale']), H, device)
+    return reg, float(ckpt['y_scale'])
+
+
+def load_regression_predictions(ckpt_path, bev_val, cmd_val, H, device, val_routes):
+    """Prediz, em metros e no formato (N, H, 2), a trajetória das amostras com o regressor do 04 (ou None)."""
+    carregado = load_regression_model(ckpt_path, H, device, val_routes)
+    if carregado is None:
+        return None
+    reg, y_scale = carregado
+    return predict_regression(reg, bev_val, cmd_val, y_scale, H, device)
 
 
 # --------------------------------------------------------------------------
@@ -266,6 +285,8 @@ def plot_cases(cases, M, save_path):
         ax_img.set_ylim(h_img - 0.5, -0.5)
         ax_img.legend(loc='lower left', fontsize=6, framealpha=0.7)
         ax_img.set_title(c['title'], fontsize=8)
+        # NOVO: arquivo exato da BEV usada nesta linha (rota/episódio/pasta/arquivo)
+        ax_img.set_xlabel(f"BEV: {c['bev_label']}" if c.get('bev_label') else '', fontsize=7)
         ax_img.set_xticks([])
         ax_img.set_yticks([])
 
@@ -300,7 +321,7 @@ def plot_cases(cases, M, save_path):
 # Montagem dos casos
 # --------------------------------------------------------------------------
 def build_case(i, bev_hwc, tau_val, command_val, z_val, logits_val, probs_val, order, prototypes,
-               M, reg_pred, origem, rank):
+               M, reg_pred, origem, rank, bev_label=None):
     top = order[i, :M]
     return {
         'bev': bev_hwc,
@@ -312,7 +333,178 @@ def build_case(i, bev_hwc, tau_val, command_val, z_val, logits_val, probs_val, o
         'true_proto': prototypes[z_val[i]],
         'reg': None if reg_pred is None else reg_pred[i],
         'title': f'{nome_cmd(command_val[i])} | {origem} | correto no top-{int(rank[i]) + 1}',
+        'bev_label': bev_label,
     }
+
+
+# --------------------------------------------------------------------------
+# NOVO: modo manual — você escolhe qual BEV avaliar
+# --------------------------------------------------------------------------
+def split_status(route_id, val_routes):
+    """
+    Diz se a rota da BEV estava no TREINO ou na VALIDAÇÃO de um modelo.
+    Resultados em rotas de treino são otimistas: o modelo já viu aquela rota.
+    """
+    if val_routes is None or not isinstance(route_id, int):
+        return 'desconhecido'
+    return 'VALIDAÇÃO' if route_id in val_routes else 'TREINO'
+
+
+def bev_label_from_path(image_path):
+    """.../route_03/ep_00/birdview_masks/0150_00.png -> 'route_03/ep_00/birdview_masks/0150_00.png'"""
+    p = Path(image_path)
+    return f'{p.parent.parent.parent.name}/{p.parent.parent.name}/{p.parent.name}/{p.name}'
+
+
+def manual_basename(sample):
+    """Nome-base dos arquivos manuais: identifica rota, episódio, instante t e pasta da BEV."""
+    image_path = Path(sample['image_path'])
+    rid = sample['route_id']
+    rota = f'route{rid:02d}' if isinstance(rid, int) else f'route{rid}'
+    ep_name = image_path.parent.parent.name.replace('_', '')  # ep_00 -> ep00
+    return f"manual_{rota}_{ep_name}_t{sample['t']:04d}_{image_path.parent.name}"
+
+
+def evaluate_manual_bev(entry_text, ctx, args, out_dir):
+    """
+    Faz, para UMA BEV escolhida, o mesmo que o modo automático faz para as amostras
+    de validação: top-M do classificador, protótipo correto, regressão direta,
+    figura e métricas. Devolve o resumo (dict) ou None se a entrada for inválida.
+    """
+    H, S, device, prototypes = ctx['H'], ctx['bev_size'], ctx['device'], ctx['prototypes']
+    K = len(prototypes)
+    M = min(args.M, K)
+    try:
+        image_path = parse_manual_entry(entry_text, args)
+        if Path(image_path).parent.name != 'birdview_masks':
+            raise ValueError('o classificador usa a BEV: informe uma imagem da pasta birdview_masks '
+                             f'(recebi a pasta {Path(image_path).parent.name!r})')
+        sample = build_manual_sample(image_path, H, args.stride)
+        cmd_value = sample['command']
+        if cmd_value not in COMMAND_TO_IDX:
+            raise ValueError(f'comando {cmd_value} fora do esperado')
+    except ValueError as e:
+        print(f'  ✗ {e}')
+        return None
+
+    tau = sample['future_trajectory']                                  # (H, 2): trajetória real
+    img_hwc = np.transpose(sample['bev'], (1, 2, 0))                   # imagem como foi gravada
+    rede_hwc = img_hwc
+    if img_hwc.shape[0] != S:                                          # mesmo tamanho usado no treino
+        rede_hwc = cv2.resize(np.ascontiguousarray(img_hwc), (S, S), interpolation=cv2.INTER_NEAREST)
+    bev_u8 = bev_to_uint8(np.transpose(rede_hwc, (2, 0, 1))[None])     # (1, 3, S, S) uint8
+    cmd_idx = torch.tensor([COMMAND_TO_IDX[cmd_value]])
+
+    # classificador: logits -> probabilidades, ranking e protótipo correto
+    logits = predict_logits(ctx['model'], bev_u8, cmd_idx, device)     # (1, K)
+    probs = softmax_np(logits)
+    z = np.array([int(np.linalg.norm(prototypes.reshape(K, -1) - tau.reshape(1, -1), axis=1).argmin())])
+    rank = true_label_rank(logits, z)
+    ade_all, fde_all = candidate_errors(tau[None], prototypes)         # (1, K)
+    _, order = min_error_at_M(ade_all, fde_all, logits, [1])
+    top = order[0, :M]
+
+    # regressão direta (se o checkpoint do 04 existir)
+    reg_pred = None
+    if ctx['reg'] is not None:
+        reg, y_scale = ctx['reg']
+        reg_pred = predict_regression(reg, bev_u8, cmd_idx, y_scale, H, device)   # (1, H, 2)
+
+    rid = sample['route_id']
+    origem = (f"route_{rid:02d}, t={sample['t']:04d}" if isinstance(rid, int)
+              else f"route_{rid}, t={sample['t']:04d}")
+    bev_label = bev_label_from_path(sample['image_path'])
+    case = build_case(0, img_hwc, tau[None], np.array([cmd_value]), z, logits, probs, order,
+                      prototypes, M, reg_pred, origem, rank, bev_label=bev_label)
+    base = manual_basename(sample)
+    fig_path = out_dir / f'{base}.png'
+    plot_cases([case], M, fig_path)
+
+    ade_top1 = float(ade_all[0, top[0]])
+    min_ade_m = float(ade_all[0, top].min())
+    piso = float(ade_all[0, z[0]])
+    reg_res = None
+    if reg_pred is not None:
+        reg_ade, reg_fde = ade_fde(reg_pred, tau[None])
+        reg_res = {'ade': reg_ade, 'fde': reg_fde}
+    status_clf = split_status(rid, ctx['val_routes'])
+    status_reg = split_status(rid, ctx['reg_val_routes'])
+
+    resumo = {
+        'bev': bev_label, 'image_path': str(sample['image_path']), 'route_id': rid, 't': sample['t'],
+        'comando': nome_cmd(cmd_value),
+        'rota_no_classificador': status_clf, 'rota_na_regressao': status_reg,
+        'prototipo_correto': int(z[0]), 'posicao_do_correto_no_ranking': int(rank[0]) + 1,
+        'acertou_top1': bool(rank[0] == 0), 'M': M, 'correto_no_topM': bool(rank[0] < M),
+        'top_M': [{'prototipo': int(k), 'prob': float(probs[0, k]), 'ade': float(ade_all[0, k])} for k in top],
+        'ade_top1': ade_top1, 'min_ade_topM': min_ade_m, 'ade_prototipo_correto': piso,
+        'regressao_direta': reg_res,
+    }
+    with open(out_dir / f'{base}.json', 'w', encoding='utf-8') as f:
+        json.dump(resumo, f, indent=2, ensure_ascii=False)
+
+    aviso = '  (resultado otimista: o classificador viu esta rota no treino)' if status_clf == 'TREINO' else ''
+    print(f'  ✓ BEV {bev_label} | comando {nome_cmd(cmd_value)}')
+    print(f'      rota no classificador: {status_clf}{aviso} | na regressão: {status_reg}')
+    print(f"      protótipo correto: {int(z[0])} | posição no ranking: {int(rank[0]) + 1}"
+          f"{' (acertou no top-1)' if rank[0] == 0 else ''}")
+    print(f'      top-{M}: ' + ', '.join(f'{int(k)} (p={probs[0, k]:.2f})' for k in top))
+    linha = (f'      ADE: top-1 {ade_top1:.3f} m | melhor dos top-{M} {min_ade_m:.3f} m | '
+             f'protótipo correto {piso:.3f} m')
+    if reg_res is not None:
+        linha += f" | regressão {reg_res['ade']:.3f} m (FDE {reg_res['fde']:.3f} m)"
+    print(linha)
+    print(f'      figura: {fig_path}')
+    return resumo
+
+
+def run_manual_mode(args):
+    """Carrega o classificador (e a regressão) já treinados e avalia as BEVs pedidas."""
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    clf_path = (Path(args.classifier_ckpt) if args.classifier_ckpt
+                else Path(args.out_dir) / 'classificador_prototipos.pth')
+    if not clf_path.exists():
+        raise SystemExit(f'{clf_path} não existe. O modo manual usa o classificador já treinado; '
+                         f'rode antes o modo automático:\n    python classificador_prototipos_topM.py')
+    ckpt = torch.load(clf_path, map_location=device, weights_only=False)
+    prototypes = np.asarray(ckpt['prototypes'], dtype=np.float32)
+    K, H = len(prototypes), int(ckpt['H'])
+    model = BEVPrototypeClassifier(K).to(device)
+    model.load_state_dict(ckpt['state_dict'])
+    model.eval()
+    val_routes = ckpt.get('val_routes')
+
+    reg = load_regression_model(args.regressor_ckpt, H, device, val_routes)
+    reg_val_routes = None
+    metricas_04 = Path(args.regressor_ckpt).parent / 'metricas.json'
+    if reg is not None and metricas_04.exists():
+        reg_val_routes = json.load(open(metricas_04)).get('val_routes')
+
+    ctx = {'model': model, 'prototypes': prototypes, 'H': H, 'device': device,
+           'bev_size': int(ckpt.get('bev_size', 192)), 'reg': reg,
+           'val_routes': val_routes, 'reg_val_routes': reg_val_routes}
+    args.source = 'birdview'   # parse_manual_entry usa este campo para o atalho "rota t"
+    out_dir = Path(args.manual_out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f'Modo manual: K={K} protótipos, H={H}, BEV {ctx["bev_size"]}px, dispositivo={device}')
+    print(f'Rotas de validação do classificador: {val_routes} | da regressão: {reg_val_routes}')
+    print(f'Saídas em {out_dir}/' + ('' if reg is not None else '  (sem regressão: checkpoint do 04 ausente)'))
+
+    for entrada in args.manual_image or []:
+        print(f'> {entrada}')
+        evaluate_manual_bev(entrada, ctx, args, out_dir)
+
+    if args.manual:
+        print('\nDigite o caminho de uma imagem BEV (pasta birdview_masks), ou "rota t" (ex.: 3 150).')
+        print('ENTER vazio (ou "q") encerra.')
+        while True:
+            try:
+                entrada = input('BEV> ')
+            except EOFError:
+                break
+            if not entrada.strip() or entrada.strip().lower() in ('q', 'sair'):
+                break
+            evaluate_manual_bev(entrada, ctx, args, out_dir)
 
 
 # --------------------------------------------------------------------------
@@ -331,7 +523,27 @@ def main():
     parser.add_argument('--regressor-ckpt', default='figures/baseline_regressao/baseline_regressao_bev.pth')
     parser.add_argument('--max-cases', type=int, default=6)
     parser.add_argument('--seed', type=int, default=4)
+    # NOVO: rótulos das BEVs e modo manual (ver docstring do arquivo)
+    parser.add_argument('--gail-experts-dir', default='gail_experts',
+                        help='pasta com route_XX/ep_YY (usada pelo atalho "rota t" do modo manual)')
+    parser.add_argument('--ep', type=int, default=0,
+                        help='episódio das BEVs (rótulos das figuras e atalho "rota t"); padrão: 0')
+    parser.add_argument('--stride', type=int, default=1,
+                        help='stride usado ao gerar o .npz (precisa ser o mesmo no modo manual)')
+    parser.add_argument('--manual-image', nargs='+', default=None, metavar='CAMINHO',
+                        help='caminho(s) de BEV(s) a avaliar, ex.: '
+                             'gail_experts/route_03/ep_00/birdview_masks/0150_00.png')
+    parser.add_argument('--manual', action='store_true',
+                        help='modo interativo: pergunta no terminal qual BEV avaliar (caminho ou "rota t")')
+    parser.add_argument('--classifier-ckpt', default=None,
+                        help='classificador treinado (padrão: <out-dir>/classificador_prototipos.pth)')
+    parser.add_argument('--manual-out-dir', default='figures/classificador_prototipos_manual')
     args = parser.parse_args()
+
+    # NOVO: no modo manual não carregamos o dataset nem treinamos: usamos o modelo salvo.
+    if args.manual or args.manual_image:
+        run_manual_mode(args)
+        return
 
     dataset_path = Path(args.dataset)
     if not dataset_path.exists():
@@ -465,10 +677,28 @@ def main():
         return (f'route_{int(route_id[j]):02d}, t={int(t_arr[j]):04d}'
                 if route_id is not None and t_arr is not None else f'amostra {int(j)}')
 
+    def bev_file(i):
+        """Arquivo da BEV da amostra de validação i (rota/episódio/pasta/arquivo)."""
+        j = val_idx[i]
+        if route_id is None or t_arr is None:
+            return f'amostra {int(j)}'
+        return f'route_{int(route_id[j]):02d}/ep_{args.ep:02d}/birdview_masks/{int(t_arr[j]):04d}_00.png'
+
     def montar(indices):
         return [build_case(i, np.transpose(bev[val_idx[i]], (1, 2, 0)), tau_val, command_val, z_val,
-                           logits_val, probs_val, order, prototypes, M, reg_pred, origem(i), rank_val)
+                           logits_val, probs_val, order, prototypes, M, reg_pred, origem(i), rank_val,
+                           bev_label=bev_file(i))
                 for i in indices]
+
+    def listar_bevs(indices):
+        """Imprime e devolve qual BEV está em cada linha da figura."""
+        linhas = []
+        for n, i in enumerate(indices, start=1):
+            print(f'    linha {n}: {bev_file(i)} | {nome_cmd(command_val[i])} | '
+                  f'correto na posição {int(rank_val[i]) + 1}')
+            linhas.append({'linha': n, 'bev': bev_file(i), 'comando': nome_cmd(command_val[i]),
+                           'posicao_do_correto': int(rank_val[i]) + 1})
+        return linhas
 
     # Atividade 2: protótipo correto no top-M, mas não no top-1
     n_dificeis = int(((rank_val >= 1) & (rank_val < M)).sum())
@@ -476,9 +706,12 @@ def main():
     print(f'{n_dificeis} de {len(rank_val)} amostras de validação ({n_dificeis / len(rank_val):.1%}) '
           f'= top-{M} ({acc_val.get(M, float((rank_val < M).mean())):.3f}) − top-1 ({acc_val[1]:.3f})')
     dificeis = pick_hard_cases(rank_val, M, rng, args.max_cases)
+    bevs_dificeis = []
     if dificeis:
         plot_cases(montar(dificeis), M, out_dir / 'casos_topM_nao_top1.png')
         print(f'  {len(dificeis)} casos desenhados em {out_dir / "casos_topM_nao_top1.png"}')
+        print('  BEVs usadas (uma por linha da figura):')
+        bevs_dificeis = listar_bevs(dificeis)
     else:
         print('  nenhum caso desse tipo na validação (o classificador acerta no top-1 ou erra além do top-M).')
 
@@ -487,10 +720,13 @@ def main():
     plot_cases(montar(estratificados), M, out_dir / 'comparacao_regressao_prototipos.png')
     print(f'\nAtividade 3: comparação desenhada em {out_dir / "comparacao_regressao_prototipos.png"}'
           + ('' if reg_pred is not None else ' (sem a curva da regressão: checkpoint do 04 ausente)'))
+    print('  BEVs usadas (uma por linha da figura):')
+    bevs_comparacao = listar_bevs(estratificados)
 
     # ---- salvar ----
     torch.save({'state_dict': best_state, 'K': K, 'H': H, 'prototypes': prototypes,
-                'command_to_idx': COMMAND_TO_IDX},
+                'command_to_idx': COMMAND_TO_IDX,
+                'bev_size': int(bev.shape[-1]), 'val_routes': val_routes},   # usados pelo modo manual
                out_dir / 'classificador_prototipos.pth')
     metricas = {
         'K': K, 'M': M, 'melhor_epoca': best_epoch, 'val_routes': val_routes,
@@ -501,6 +737,8 @@ def main():
         'piso_quantizacao_ade': piso, 'oraculo_melhor_prototipo_ade': melhor_possivel,
         'regressao_direta': None if reg_ade is None else {'ade': reg_ade, 'fde': reg_fde},
         'casos_topM_nao_top1': {'n': n_dificeis, 'total_val': int(len(rank_val))},
+        'bevs_casos_topM_nao_top1': bevs_dificeis,
+        'bevs_comparacao_regressao': bevs_comparacao,
         'historico': history,
     }
     with open(out_dir / 'metricas.json', 'w') as f:
