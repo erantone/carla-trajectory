@@ -1,3 +1,4 @@
+import argparse
 import carla
 import numpy as np
 import pandas as pd
@@ -12,6 +13,16 @@ from carla_gym.core.task_actor.scenario_actor.agents.constant_speed_agent import
 from carla_gym.utils.expert_noiser import ExpertNoiser
 from rl_birdview_wrapper import RlBirdviewWrapper
 
+
+# ---------------------------------------------------------------------------
+# Controlador lateral do especialista
+#   'pid'          -> controlador original (PID sobre o angulo ate o proximo waypoint)
+#   'pure_pursuit' -> Pure Pursuit com Ld fixo (LOOKAHEAD_DISTANCE, em metros)
+# Pode ser sobrescrito pela linha de comando:
+#   python data_collect.py --controller pure_pursuit --ld 6.0
+# ---------------------------------------------------------------------------
+LATERAL_CONTROLLER = 'pure_pursuit'
+LOOKAHEAD_DISTANCE = 5.0
 
 reward_configs = {
     'hero': {
@@ -88,13 +99,27 @@ obs_configs = { #"sentidos" do carro: velocidade, controle, bdv, plano de rotas,
 }
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Coleta de dados do especialista no CARLA')
+    parser.add_argument('--controller', choices=['pid', 'pure_pursuit'], default=LATERAL_CONTROLLER,
+                        help='controlador lateral do especialista')
+    parser.add_argument('--ld', type=float, default=LOOKAHEAD_DISTANCE,
+                        help='distancia de lookahead fixa do Pure Pursuit, em metros')
+    parser.add_argument('--out', default=None,
+                        help="nome da subpasta dentro de gail_experts/ (padrao: 'pid' ou 'pure_pursuit_ld<Ld>')")
+    args = parser.parse_args()
+
+    exp_name = args.out or ('pure_pursuit_ld%g' % args.ld if args.controller == 'pure_pursuit' else 'pid')
+
     cfg = json.load(open("config.json", "r"))
     env = LeaderboardEnv(obs_configs=obs_configs, reward_configs=reward_configs,
                          terminal_configs=terminal_configs, host="localhost", port=cfg['port'],
                          seed=2021, no_rendering=False, **env_configs)
     env = RlBirdviewWrapper(env)
-    expert_file_dir = Path('gail_experts')
+    expert_file_dir = Path('gail_experts') / exp_name
     expert_file_dir.mkdir(parents=True, exist_ok=True)
+    with open(expert_file_dir / 'controller.json', 'w') as f:
+        json.dump({'controller': args.controller, 'ld': args.ld}, f)
+    print('Salvando dataset em:', expert_file_dir)
     # obs_metrics = ['control', 'vel_xy', 'linear_speed', 'vec', 'traj', 'cmd', 'command', 'state']
     for route_id in tqdm.tqdm(range(10)): #laço de repetição da execução das rotas
         env.set_task_idx(route_id)
@@ -110,7 +135,9 @@ if __name__ == '__main__':
             lateral_noiser = ExpertNoiser('Spike', frequency=25, intensity=4, min_noise_time_amount=0.5) #ruído lateral: não aplicado
 
             obs = env.reset() #reposiciona o carro no início da rota e retorna a 1ª observação
-            basic_agent = ConstantSpeedAgent(env.env._ev_handler.ego_vehicles['hero'], None, 6.0) #especialista PID que vai manter 6m/s e seguir a rota
+            basic_agent = ConstantSpeedAgent(env.env._ev_handler.ego_vehicles['hero'], None, 6.0,
+                                             lateral_controller=args.controller,
+                                             lookahead_distance=args.ld)  # especialista: mantem 6 m/s e segue a rota (PID ou Pure Pursuit)
             ep_dict = {} #Cada passo da simulação acrescenta um item
             ep_dict['done'] = []
             ep_dict['actions'] = []

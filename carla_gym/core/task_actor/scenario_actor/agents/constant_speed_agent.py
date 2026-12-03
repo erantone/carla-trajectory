@@ -11,12 +11,20 @@ from .utils.local_planner import LocalPlanner
 
 
 class ConstantSpeedAgent(object):
-    def __init__(self, scenario_vehicle, hero_vehicles, target_speed=0.0, max_skip=20, success_dist=5.0):
+    def __init__(self, scenario_vehicle, hero_vehicles, target_speed=0.0, max_skip=20, success_dist=5.0,
+                 lateral_controller='pid', lookahead_distance=6.0):
         self._scenario_vehicle = scenario_vehicle
         self._dest_transform = scenario_vehicle.dest_transform
         self._success_dist = success_dist
 
-        self._local_planner = LocalPlanner(target_speed=target_speed)
+        self._local_planner = LocalPlanner(target_speed=target_speed,
+                                           lateral_controller=lateral_controller,
+                                           lookahead_distance=lookahead_distance,
+                                           vehicle=scenario_vehicle.vehicle)
+
+    def set_lookahead_distance(self, ld):
+        """Ajusta o Ld do Pure Pursuit em tempo de execucao (metros)."""
+        self._local_planner.set_lookahead_distance(ld)
 
     def get_action(self):
         transform = self._scenario_vehicle.vehicle.get_transform()
