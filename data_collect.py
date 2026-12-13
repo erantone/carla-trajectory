@@ -22,7 +22,7 @@ from rl_birdview_wrapper import RlBirdviewWrapper
 #   python data_collect.py --controller pure_pursuit --ld 6.0
 # ---------------------------------------------------------------------------
 LATERAL_CONTROLLER = 'pure_pursuit'
-LOOKAHEAD_DISTANCE = 5.0
+LOOKAHEAD_DISTANCE = 1.5
 
 reward_configs = {
     'hero': {
@@ -138,6 +138,14 @@ if __name__ == '__main__':
             basic_agent = ConstantSpeedAgent(env.env._ev_handler.ego_vehicles['hero'], None, 6.0,
                                              lateral_controller=args.controller,
                                              lookahead_distance=args.ld)  # especialista: mantem 6 m/s e segue a rota (PID ou Pure Pursuit)
+
+            # Rota prevista (plano global) deste episodio, [x, y, comando] por waypoint.
+            # Usada por gerar_video_trajetorias.py para comparar com o caminho percorrido.
+            rota_prevista = [[wp.transform.location.x, wp.transform.location.y, cmd.value]
+                             for wp, cmd in env.env._ev_handler.ego_vehicles['hero'].route_plan]
+            with open(episode_dir / 'planned_route.json', 'w') as f:
+                json.dump(rota_prevista, f)
+
             ep_dict = {} #Cada passo da simulação acrescenta um item
             ep_dict['done'] = []
             ep_dict['actions'] = []

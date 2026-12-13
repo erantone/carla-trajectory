@@ -10,3 +10,4 @@ wandb
 *.pyc
 *.npz
 screenlog.0
+*.pdf

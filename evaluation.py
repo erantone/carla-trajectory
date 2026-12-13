@@ -6,6 +6,7 @@ from pathlib import Path
 import wandb
 import gym
 import json
+import argparse
 
 from expert_dataset import ExpertDataset
 from agent_policy import AgentPolicy
@@ -24,15 +25,15 @@ env_configs = {
 }
 
 
-def eval_bc(policy, device, env):
-    ckpt_dir = Path('ckpt')
+def eval_bc(policy, device, env, exp_name):
+    ckpt_dir = Path('ckpt') / exp_name
 
     ckpt_path = (ckpt_dir / 'ckpt_latest.pth').as_posix()
     saved_variables = th.load(ckpt_path, map_location=device)
 
     policy.load_state_dict(saved_variables['policy_state_dict'])
 
-    video_path = Path('video')
+    video_path = Path('video') / exp_name
     video_path.mkdir(parents=True, exist_ok=True)
 
     eval_video_path = (video_path / f'bc_eval.mp4').as_posix()
@@ -49,6 +50,11 @@ def env_maker():
     return env
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--exp', required=True,
+                        help='nome do experimento (mesmo nome da pasta do dataset), ex.: pure_pursuit_ld5')
+    args = parser.parse_args()
+
     env = SubprocVecEnv([env_maker])
 
     observation_space = {}
@@ -76,4 +82,4 @@ if __name__ == '__main__':
     batch_size = 24
     print ("aqui")
 
-    eval_bc(policy, device, env)
+    eval_bc(policy, device, env, args.exp)

@@ -6,6 +6,7 @@ from pathlib import Path
 import wandb
 import gym
 import json
+import argparse
 
 from expert_dataset import ExpertDataset
 from agent_policy import AgentPolicy
@@ -13,12 +14,12 @@ from rl_birdview_wrapper import RlBirdviewWrapper
 from data_collect import reward_configs, terminal_configs, obs_configs
 
 
-def learn_bc(policy, device, expert_loader, eval_loader, resume_last_train):
-    output_dir = Path('outputs')
+def learn_bc(policy, device, expert_loader, eval_loader, resume_last_train, exp_name):
+    output_dir = Path('outputs') / exp_name
     output_dir.mkdir(parents=True, exist_ok=True)
     last_checkpoint_path = output_dir / 'checkpoint.txt'
 
-    ckpt_dir = Path('ckpt')
+    ckpt_dir = Path('ckpt') / exp_name
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     if resume_last_train:
@@ -36,13 +37,13 @@ def learn_bc(policy, device, expert_loader, eval_loader, resume_last_train):
         policy.load_state_dict(saved_variables['policy_state_dict'])
         wandb.init(project='gail-carla2', id=wandb_run_id, resume='must')
     else:
-        run = wandb.init(project='gail-carla2', reinit=True)
+        run = wandb.init(project='gail-carla2', name=exp_name, reinit=True)
         with open(last_checkpoint_path, 'w') as log_file:
             log_file.write(wandb.run.path)
         start_ep = 0
         i_steps = 0
 
-    video_path = Path('video')
+    video_path = Path('video') / exp_name
     video_path.mkdir(parents=True, exist_ok=True)
 
     optimizer = optim.Adam(policy.parameters(), lr=1e-5)
@@ -125,6 +126,13 @@ def learn_bc(policy, device, expert_loader, eval_loader, resume_last_train):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset', default='gail_experts',
+                        help='pasta do dataset, ex.: gail_experts/pure_pursuit_ld5')
+    args = parser.parse_args()
+    dataset_dir = args.dataset
+    exp_name = Path(dataset_dir).name
+
     resume_last_train = False
 
     observation_space = {}
@@ -153,7 +161,7 @@ if __name__ == '__main__':
 
     gail_train_loader = th.utils.data.DataLoader(
         ExpertDataset(
-            'gail_experts',
+            dataset_dir,
             n_routes=8, #alterado para testes n_routes = 1
             n_eps=1,
         ),
@@ -163,7 +171,7 @@ if __name__ == '__main__':
     
     gail_val_loader = th.utils.data.DataLoader(
         ExpertDataset(
-            'gail_experts',
+            dataset_dir,
             n_routes=2, #alterado para testes n_routes = 1
             n_eps=1,
             route_start=8 #alterado para testes, n_routes = 1
@@ -172,4 +180,4 @@ if __name__ == '__main__':
         shuffle=True,
     )
 
-    learn_bc(policy, device, gail_train_loader, gail_val_loader, resume_last_train)
+    learn_bc(policy, device, gail_train_loader, gail_val_loader, resume_last_train, exp_name)
